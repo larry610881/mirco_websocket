@@ -1,0 +1,93 @@
+trigger:
+  - main
+
+pool:
+  name: Default
+
+variables:
+  - group: GCP_Vars # 讀取 Variable Group: GCP_PROJECT_ID, GCP_REGION, ARTIFACT_REPO_NAME, GCP_SA_KEY
+  - name: IMAGE_TAG
+    value: '$(Build.BuildId)'
+  - name: REPO_PREFIX
+    value: '$(GCP_REGION)-docker.pkg.dev/$(GCP_PROJECT_ID)/$(ARTIFACT_REPO_NAME)'
+
+steps:
+  # 1. 登入 Google Cloud SDK
+  - task: Bash@3
+    displayName: 'Login to Google Cloud'
+    inputs:
+      targetType: 'inline'
+      script: |
+        # 將 JSON Key 寫入暫存檔
+        echo '$(GCP_SA_KEY)' > $(System.DefaultWorkingDirectory)/gcp-key.json
+        
+        # 認證 gcloud
+        gcloud auth activate-service-account --key-file=$(System.DefaultWorkingDirectory)/gcp-key.json
+        gcloud config set project $(GCP_PROJECT_ID)
+        
+        # 設定 Docker 認證以推送到 Artifact Registry
+        gcloud auth configure-docker $(GCP_REGION)-docker.pkg.dev --quiet
+
+  # 2. Build & Push Gateway Image
+  - task: Bash@3
+    displayName: 'Build and Push Gateway'
+    inputs:
+      targetType: 'inline'
+      script: |
+        echo "Building Gateway..."
+        docker build -t $(REPO_PREFIX)/gateway:$(IMAGE_TAG) -f gateway/Dockerfile .
+        docker tag $(REPO_PREFIX)/gateway:$(IMAGE_TAG) $(REPO_PREFIX)/gateway:latest
+        
+        echo "Pushing Gateway..."
+        docker push $(REPO_PREFIX)/gateway:$(IMAGE_TAG)
+        docker push $(REPO_PREFIX)/gateway:latest
+
+  # 3. Build & Push Worker Image
+  - task: Bash@3
+    displayName: 'Build and Push Worker'
+    inputs:
+      targetType: 'inline'
+      script: |
+        echo "Building Worker..."
+        docker build -t $(REPO_PREFIX)/worker:$(IMAGE_TAG) -f worker/Dockerfile .
+        docker tag $(REPO_PREFIX)/worker:$(IMAGE_TAG) $(REPO_PREFIX)/worker:latest
+        
+        echo "Pushing Worker..."
+        docker push $(REPO_PREFIX)/worker:$(IMAGE_TAG)
+        docker push $(REPO_PREFIX)/worker:latest
+
+  # 4. Deploy to Cloud Run
+  - task: Bash@3
+    displayName: 'Deploy to Cloud Run'
+    inputs:
+      targetType: 'inline'
+      script: |
+        # 部署 Gateway
+        echo "Deploying Gateway..."
+        gcloud run deploy gateway-service \
+          --image $(REPO_PREFIX)/gateway:$(IMAGE_TAG) \
+          --region $(GCP_REGION) \
+          --platform managed \
+          --allow-unauthenticated \
+          --port 8000 \
+          --set-env-vars="ENV=production"
+          # 如果有其他環境變數，請加在 --set-env-vars 後面，例如 --set-env-vars="DB_HOST=x,DB_PASS=y"
+
+        # 部署 Worker
+        echo "Deploying Worker..."
+        gcloud run deploy worker-service \
+          --image $(REPO_PREFIX)/worker:$(IMAGE_TAG) \
+          --region $(GCP_REGION) \
+          --platform managed \
+          --no-allow-unauthenticated \
+          --set-env-vars="ENV=production"
+          # Worker 通常不需要公開存取，所以用 --no-allow-unauthenticated，除非它是 web worker
+
+  # 5. 清理 Key File (安全性)
+  - task: Bash@3
+    displayName: 'Cleanup Keys'
+    condition: always() # 無論成功失敗都執行
+    inputs:
+      targetType: 'inline'
+      script: |
+        rm -f $(System.DefaultWorkingDirectory)/gcp-key.json

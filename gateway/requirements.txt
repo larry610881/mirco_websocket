@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+redis
+PyJWT
+websockets
+pydantic-settings
+python-multipart
